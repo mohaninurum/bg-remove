@@ -127,9 +127,9 @@ class ImageProcessingService {
       );
       decodeWatch.stop();
 
-      // 2. Dual-AI Deep Remove:
-      //    Step 2a: Run U2NetP semantic saliency (320x320) to locate the true
-      //    human/foreground region and reject screenshots/trees/furniture clutter.
+      // 2. Ultra AI Dual-Model Pipeline:
+      //    Step 2a: Compute low-light shadow-lift gamma (ONLY for resized AI inputs;
+      //    never touches original full-res RGB output!) and run U2NetP saliency.
       emitProgress(ProcessingStage.runningInference, 0.32);
       final infWatch = Stopwatch()..start();
       final u2pImg = img.copyResize(
@@ -138,7 +138,11 @@ class ImageProcessingService {
         height: U2NetPModelSpec.inputSize,
         interpolation: img.Interpolation.linear,
       );
-      Float32List? u2pNchw = _imageToU2NetPNchw(u2pImg);
+      final double aiGamma = request.config.enableLowLightBoost
+          ? _computeLowLightGamma(u2pImg)
+          : 1.0;
+
+      Float32List? u2pNchw = _imageToU2NetPNchw(u2pImg, gamma: aiGamma);
       final u2pAlpha = ModnetService.runU2NetPSync(
         sessionAddress: request.u2netpSessionAddress,
         nchwInput: u2pNchw,
@@ -186,14 +190,12 @@ class ImageProcessingService {
           height: infSize.height,
           interpolation: img.Interpolation.linear,
         );
-        Float32List? nchwInput = _imageToModnetNchw(infImg);
-        final rawCropAlpha = ModnetService.runInferenceSync(
+        final rawCropAlpha = _runModnetWithOptionalTta(
+          infImg: infImg,
           sessionAddress: request.sessionAddress,
-          nchwInput: nchwInput,
-          width: infSize.width,
-          height: infSize.height,
+          gamma: aiGamma,
+          enableFlipTta: request.config.enableFlipTta,
         );
-        nchwInput = null;
         AlphaRefinementService.removeDisconnectedIslands(
           rawCropAlpha,
           infSize.width,
@@ -217,14 +219,12 @@ class ImageProcessingService {
           height: infSize.height,
           interpolation: img.Interpolation.linear,
         );
-        Float32List? nchwInput = _imageToModnetNchw(infImg);
-        final rawAlpha = ModnetService.runInferenceSync(
+        final rawAlpha = _runModnetWithOptionalTta(
+          infImg: infImg,
           sessionAddress: request.sessionAddress,
-          nchwInput: nchwInput,
-          width: infSize.width,
-          height: infSize.height,
+          gamma: aiGamma,
+          enableFlipTta: request.config.enableFlipTta,
         );
-        nchwInput = null;
         AlphaRefinementService.removeDisconnectedIslands(
           rawAlpha,
           infSize.width,
@@ -515,8 +515,99 @@ class ImageProcessingService {
     return fullWorking;
   }
 
+  /// Measures average image luminance on the resized inference preview and
+  /// returns a shadow-lift gamma (`< 1.0`) for dark/low-light photos.
+  static double _computeLowLightGamma(img.Image smallImg) {
+    final data = smallImg.data;
+    double sumLuma = 0.0;
+    final count = smallImg.width * smallImg.height;
+    if (count == 0) return 1.0;
+
+    const inv255 = 1.0 / 255.0;
+    if (data is img.ImageDataUint8 &&
+        (smallImg.numChannels == 3 || smallImg.numChannels == 4)) {
+      final bytes = data.data;
+      final ch = smallImg.numChannels;
+      var sIdx = 0;
+      for (var i = 0; i < count; i++) {
+        sumLuma +=
+            (0.299 * bytes[sIdx] + 0.587 * bytes[sIdx + 1] + 0.114 * bytes[sIdx + 2]) *
+                inv255;
+        sIdx += ch;
+      }
+    } else {
+      for (var y = 0; y < smallImg.height; y++) {
+        for (var x = 0; x < smallImg.width; x++) {
+          final px = smallImg.getPixel(x, y);
+          sumLuma += 0.299 * px.rNormalized +
+              0.587 * px.gNormalized +
+              0.114 * px.bNormalized;
+        }
+      }
+    }
+
+    final meanLuma = sumLuma / count;
+    if (meanLuma < 0.16) return 0.65;
+    if (meanLuma < 0.28) return 0.78;
+    return 1.0;
+  }
+
+  /// Runs MODNet inference with optional Horizontal-Flip Test-Time Augmentation
+  /// and disagreement-aware fusion to suppress asymmetric background artifacts.
+  static Float32List _runModnetWithOptionalTta({
+    required img.Image infImg,
+    required int sessionAddress,
+    required double gamma,
+    required bool enableFlipTta,
+  }) {
+    final w = infImg.width;
+    final h = infImg.height;
+
+    Float32List? nchw1 = _imageToModnetNchw(infImg, gamma: gamma);
+    final a1 = ModnetService.runInferenceSync(
+      sessionAddress: sessionAddress,
+      nchwInput: nchw1,
+      width: w,
+      height: h,
+    );
+    nchw1 = null;
+
+    if (!enableFlipTta) return a1;
+
+    Float32List? nchwFlip = _imageToModnetNchw(
+      infImg,
+      gamma: gamma,
+      horizontalFlip: true,
+    );
+    final a2Flipped = ModnetService.runInferenceSync(
+      sessionAddress: sessionAddress,
+      nchwInput: nchwFlip,
+      width: w,
+      height: h,
+    );
+    nchwFlip = null;
+
+    final fused = Float32List(w * h);
+    for (var y = 0; y < h; y++) {
+      final row = y * w;
+      for (var x = 0; x < w; x++) {
+        final v1 = a1[row + x];
+        final v2 = a2Flipped[row + (w - 1 - x)];
+        final diff = (v1 - v2).abs();
+        final avg = 0.5 * (v1 + v2);
+        final cons = v1 < v2 ? v1 : v2;
+        final disagreeW = ((diff - 0.12) / 0.35).clamp(0.0, 1.0);
+        fused[row + x] = avg * (1.0 - 0.55 * disagreeW) + cons * (0.55 * disagreeW);
+      }
+    }
+    return fused;
+  }
+
   /// Converts a `320 x 320` image into ImageNet-normalized NCHW `[1, 3, 320, 320]`.
-  static Float32List _imageToU2NetPNchw(img.Image image) {
+  static Float32List _imageToU2NetPNchw(
+    img.Image image, {
+    double gamma = 1.0,
+  }) {
     final w = image.width;
     final h = image.height;
     final planeSize = w * h;
@@ -526,6 +617,16 @@ class ImageProcessingService {
     final bOffset = planeSize * 2;
 
     const inv255 = 1.0 / 255.0;
+    final useLut = (gamma - 1.0).abs() > 0.01;
+    final Float32List? lut = useLut
+        ? Float32List.fromList(
+            List<double>.generate(
+              256,
+              (v) => math.pow(v * inv255, gamma).toDouble(),
+            ),
+          )
+        : null;
+
     final meanR = U2NetPModelSpec.imageMean[0];
     final meanG = U2NetPModelSpec.imageMean[1];
     final meanB = U2NetPModelSpec.imageMean[2];
@@ -540,9 +641,14 @@ class ImageProcessingService {
       final ch = image.numChannels;
       var srcIdx = 0;
       for (var i = 0; i < planeSize; i++) {
-        tensor[rOffset + i] = (bytes[srcIdx] * inv255 - meanR) * invStdR;
-        tensor[gOffset + i] = (bytes[srcIdx + 1] * inv255 - meanG) * invStdG;
-        tensor[bOffset + i] = (bytes[srcIdx + 2] * inv255 - meanB) * invStdB;
+        final r = lut != null ? lut[bytes[srcIdx]] : bytes[srcIdx] * inv255;
+        final g =
+            lut != null ? lut[bytes[srcIdx + 1]] : bytes[srcIdx + 1] * inv255;
+        final b =
+            lut != null ? lut[bytes[srcIdx + 2]] : bytes[srcIdx + 2] * inv255;
+        tensor[rOffset + i] = (r - meanR) * invStdR;
+        tensor[gOffset + i] = (g - meanG) * invStdG;
+        tensor[bOffset + i] = (b - meanB) * invStdB;
         srcIdx += ch;
       }
       return tensor;
@@ -552,9 +658,18 @@ class ImageProcessingService {
     for (var y = 0; y < h; y++) {
       for (var x = 0; x < w; x++) {
         final px = image.getPixel(x, y);
-        tensor[rOffset + i] = (px.rNormalized - meanR) * invStdR;
-        tensor[gOffset + i] = (px.gNormalized - meanG) * invStdG;
-        tensor[bOffset + i] = (px.bNormalized - meanB) * invStdB;
+        final r = useLut
+            ? math.pow(px.rNormalized.clamp(0.0, 1.0), gamma).toDouble()
+            : px.rNormalized.toDouble();
+        final g = useLut
+            ? math.pow(px.gNormalized.clamp(0.0, 1.0), gamma).toDouble()
+            : px.gNormalized.toDouble();
+        final b = useLut
+            ? math.pow(px.bNormalized.clamp(0.0, 1.0), gamma).toDouble()
+            : px.bNormalized.toDouble();
+        tensor[rOffset + i] = (r - meanR) * invStdR;
+        tensor[gOffset + i] = (g - meanG) * invStdG;
+        tensor[bOffset + i] = (b - meanB) * invStdB;
         i++;
       }
     }
@@ -579,7 +694,11 @@ class ImageProcessingService {
 
   /// Converts an RGB/RGBA `img.Image` into NCHW `[1, 3, H, W]` `Float32List`
   /// normalized with `mean = [0.5, 0.5, 0.5]`, `std = [0.5, 0.5, 0.5]`.
-  static Float32List _imageToModnetNchw(img.Image image) {
+  static Float32List _imageToModnetNchw(
+    img.Image image, {
+    double gamma = 1.0,
+    bool horizontalFlip = false,
+  }) {
     final w = image.width;
     final h = image.height;
     final planeSize = w * h;
@@ -588,30 +707,65 @@ class ImageProcessingService {
     final gOffset = planeSize;
     final bOffset = planeSize * 2;
     const invHalf = 1.0 / 127.5;
+    const inv255 = 1.0 / 255.0;
+
+    final useLut = (gamma - 1.0).abs() > 0.01;
+    final Float32List? lut = useLut
+        ? Float32List.fromList(
+            List<double>.generate(
+              256,
+              (v) => math.pow(v * inv255, gamma).toDouble() * 2.0 - 1.0,
+            ),
+          )
+        : null;
 
     final rawData = image.data;
     if (rawData is img.ImageDataUint8 &&
         (image.numChannels == 3 || image.numChannels == 4)) {
       final bytes = rawData.data;
       final ch = image.numChannels;
-      var srcIdx = 0;
-      for (var i = 0; i < planeSize; i++) {
-        tensor[rOffset + i] = bytes[srcIdx] * invHalf - 1.0;
-        tensor[gOffset + i] = bytes[srcIdx + 1] * invHalf - 1.0;
-        tensor[bOffset + i] = bytes[srcIdx + 2] * invHalf - 1.0;
-        srcIdx += ch;
+      for (var y = 0; y < h; y++) {
+        final dstRow = y * w;
+        final srcRow = y * w * ch;
+        for (var x = 0; x < w; x++) {
+          final sx = horizontalFlip ? (w - 1 - x) : x;
+          final sIdx = srcRow + sx * ch;
+          final dIdx = dstRow + x;
+          if (lut != null) {
+            tensor[rOffset + dIdx] = lut[bytes[sIdx]];
+            tensor[gOffset + dIdx] = lut[bytes[sIdx + 1]];
+            tensor[bOffset + dIdx] = lut[bytes[sIdx + 2]];
+          } else {
+            tensor[rOffset + dIdx] = bytes[sIdx] * invHalf - 1.0;
+            tensor[gOffset + dIdx] = bytes[sIdx + 1] * invHalf - 1.0;
+            tensor[bOffset + dIdx] = bytes[sIdx + 2] * invHalf - 1.0;
+          }
+        }
       }
       return tensor;
     }
 
-    var i = 0;
     for (var y = 0; y < h; y++) {
+      final dstRow = y * w;
       for (var x = 0; x < w; x++) {
-        final px = image.getPixel(x, y);
-        tensor[rOffset + i] = px.rNormalized * 2.0 - 1.0;
-        tensor[gOffset + i] = px.gNormalized * 2.0 - 1.0;
-        tensor[bOffset + i] = px.bNormalized * 2.0 - 1.0;
-        i++;
+        final sx = horizontalFlip ? (w - 1 - x) : x;
+        final px = image.getPixel(sx, y);
+        final dIdx = dstRow + x;
+        if (useLut) {
+          tensor[rOffset + dIdx] =
+              math.pow(px.rNormalized.clamp(0.0, 1.0), gamma).toDouble() * 2.0 -
+                  1.0;
+          tensor[gOffset + dIdx] =
+              math.pow(px.gNormalized.clamp(0.0, 1.0), gamma).toDouble() * 2.0 -
+                  1.0;
+          tensor[bOffset + dIdx] =
+              math.pow(px.bNormalized.clamp(0.0, 1.0), gamma).toDouble() * 2.0 -
+                  1.0;
+        } else {
+          tensor[rOffset + dIdx] = px.rNormalized * 2.0 - 1.0;
+          tensor[gOffset + dIdx] = px.gNormalized * 2.0 - 1.0;
+          tensor[bOffset + dIdx] = px.bNormalized * 2.0 - 1.0;
+        }
       }
     }
     return tensor;

@@ -1,9 +1,9 @@
-/// Configuration for 3-channel RGB edge-aware hair matting and halo removal.
+/// Configuration for Ultra AI edge-aware hair matting and halo removal.
 class AlphaRefinementConfig {
   const AlphaRefinementConfig({
     this.maxWorkingDimension = 1024,
     this.guidedFilterRadius = 3,
-    this.guidedFilterEpsilon = 0.00015,
+    this.guidedFilterEpsilon = 0.0004,
     this.guidedFilterEdgeWeight = 0.65,
     this.colorLineSmallRadius = 5,
     this.colorLineLargeRadius = 15,
@@ -14,6 +14,8 @@ class AlphaRefinementConfig {
     this.backgroundWeightThreshold = 0.06,
     this.dehaloStrength = 1.0,
     this.maxPreviewDimension = 1600,
+    this.enableFlipTta = true,
+    this.enableLowLightBoost = true,
   });
 
   /// Longest edge used to compute working-resolution refinement maps
@@ -23,7 +25,8 @@ class AlphaRefinementConfig {
   /// Spatial radius (in working-resolution pixels) for the 3-channel RGB Guided Filter.
   final int guidedFilterRadius;
 
-  /// Regularization parameter `eps` controlling 3D RGB edge sensitivity.
+  /// Regularization parameter `eps` controlling 3D RGB edge sensitivity
+  /// while preventing singular matrix spikes on isolated 1-2px noise.
   final double guidedFilterEpsilon;
 
   /// Blend weight of the RGB guided filter inside the edge transition band.
@@ -55,4 +58,12 @@ class AlphaRefinementConfig {
 
   /// Longest edge for lightweight UI before/after preview images.
   final int maxPreviewDimension;
+
+  /// Runs Horizontal-Flip Test-Time Augmentation ensemble with disagreement
+  /// suppression to eliminate asymmetric clutter & sharpen hair boundaries.
+  final bool enableFlipTta;
+
+  /// Automatically lifts shadows on the resized AI inference tensors when
+  /// the photo is low-light/dark, leaving full-res output colors untouched.
+  final bool enableLowLightBoost;
 }
