@@ -7,7 +7,7 @@ enum ProcessingStage {
   idle('Ready', 0.0),
   initializingModel('Loading MODNet AI model...', 0.1),
   decodingImage('Reading full-resolution photo...', 0.2),
-  runningInference('Analyzing portrait & hair strands...', 0.45),
+  runningInference('Deep AI segmentation & hair matting...', 0.45),
   refiningEdges('Refining edges & removing halos...', 0.68),
   compositingFullRes('Applying alpha to original resolution...', 0.84),
   encodingPng('Encoding lossless transparent PNG...', 0.94),

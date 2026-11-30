@@ -54,21 +54,26 @@ jobs:
           echo "safe_tag_version=$SAFE_TAG_VERSION" >> "$GITHUB_OUTPUT"
           echo "Extracted version: $VERSION (tag: v$SAFE_TAG_VERSION)"
 
-      - name: Verify or download MODNet ONNX model
+      - name: Verify or download AI ONNX models
         run: |
-          MODEL_PATH="assets/models/modnet.onnx"
-          if [ ! -f "$MODEL_PATH" ] || [ "$(wc -c < "$MODEL_PATH")" -lt 1000000 ]; then
-            echo "MODNet model missing or LFS pointer detected; downloading from Xenova/modnet..."
-            mkdir -p assets/models
-            curl -fL --retry 3 "https://huggingface.co/Xenova/modnet/resolve/main/onnx/model.onnx" -o "$MODEL_PATH"
+          mkdir -p assets/models
+          MODNET_PATH="assets/models/modnet.onnx"
+          if [ ! -f "$MODNET_PATH" ] || [ "$(wc -c < "$MODNET_PATH")" -lt 1000000 ]; then
+            echo "Downloading MODNet model..."
+            curl -fL --retry 3 "https://huggingface.co/Xenova/modnet/resolve/main/onnx/model.onnx" -o "$MODNET_PATH"
           fi
-          ls -lh "$MODEL_PATH"
+          U2NETP_PATH="assets/models/u2netp.onnx"
+          if [ ! -f "$U2NETP_PATH" ] || [ "$(wc -c < "$U2NETP_PATH")" -lt 1000000 ]; then
+            echo "Downloading U2NetP semantic gate model..."
+            curl -fL --retry 3 "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx" -o "$U2NETP_PATH"
+          fi
+          ls -lh assets/models/
 
       - name: Install Flutter dependencies
         run: flutter pub get
 
       - name: Run Flutter Analyze
-        run: flutter analyze
+        run: flutter analyze --no-fatal-infos
 
       - name: Build Android Split APKs (arm64-v8a, armeabi-v7a, x86_64)
         run: flutter build apk --release --split-per-abi

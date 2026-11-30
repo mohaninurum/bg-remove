@@ -165,6 +165,38 @@ class AlphaRefinementService {
     }
   }
 
+  /// Applies a dilated semantic gate from U2NetP (`u2pAlpha` upsampled to
+  /// `w x h`) to suppress faraway false positives (trees, logs, UI borders)
+  /// while keeping 100% of MODNet's crisp hair detail near the subject.
+  static void applySemanticSpatialGate({
+    required Float32List modnetAlpha,
+    required Float32List u2pAlphaWorking,
+    required int width,
+    required int height,
+    int dilationRadius = 26,
+  }) {
+    final count = width * height;
+    if (count == 0) return;
+
+    final uBinary = Float32List(count);
+    for (var i = 0; i < count; i++) {
+      uBinary[i] = u2pAlphaWorking[i] > 0.12 ? 1.0 : 0.0;
+    }
+
+    final sat = Float64List((width + 1) * (height + 1));
+    final uDilated = _boxFilterStatic(uBinary, width, height, dilationRadius, sat);
+
+    for (var i = 0; i < count; i++) {
+      final gate = (uDilated[i] * 8.0).clamp(0.0, 1.0);
+      final m = modnetAlpha[i];
+      // Preserve extremely high-confidence core only softly if gate is low;
+      // zero out distant tree/ground/border clutter outside the dilated subject.
+      final softFloor = m > 0.96 ? 0.5 : 0.0;
+      final weight = gate > softFloor ? gate : softFloor;
+      modnetAlpha[i] = m * weight;
+    }
+  }
+
   /// Computes working-resolution refinement maps.
   /// If [preUpsampledAlpha] is provided (e.g. from a 2-pass subject crop), it
   /// must have size `guideImage.width * guideImage.height` and is used directly.
@@ -584,6 +616,15 @@ class AlphaRefinementService {
 
   /// O(1)-per-pixel box filter using a 2D summed-area table (`sat`).
   Float32List _boxFilter(
+    Float32List src,
+    int w,
+    int h,
+    int r,
+    Float64List sat,
+  ) =>
+      _boxFilterStatic(src, w, h, r, sat);
+
+  static Float32List _boxFilterStatic(
     Float32List src,
     int w,
     int h,

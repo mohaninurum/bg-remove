@@ -9,6 +9,7 @@ import '../../domain/entities/background_removal_result.dart';
 import '../../domain/entities/matting_metrics.dart';
 import '../models/alpha_refinement_config.dart';
 import '../models/modnet_model_spec.dart';
+import '../models/u2netp_model_spec.dart';
 import 'alpha_refinement_service.dart';
 import 'modnet_service.dart';
 
@@ -34,6 +35,7 @@ class IsolateProcessingRequest {
     required this.sourcePath,
     required this.outputPngPath,
     required this.sessionAddress,
+    required this.u2netpSessionAddress,
     required this.executionProvider,
     required this.config,
     required this.sendPort,
@@ -42,6 +44,7 @@ class IsolateProcessingRequest {
   final String sourcePath;
   final String outputPngPath;
   final int sessionAddress;
+  final int u2netpSessionAddress;
   final String executionProvider;
   final AlphaRefinementConfig config;
   final SendPort sendPort;
@@ -124,42 +127,136 @@ class ImageProcessingService {
       );
       decodeWatch.stop();
 
-      // 2. Prepare resized RGB tensor for MODNet (shortest edge = 512, mod 32).
-      emitProgress(ProcessingStage.runningInference, 0.35);
-      final infSize = ModnetModelSpec.computeInferenceSize(origW, origH);
-      final infImg = img.copyResize(
+      // 2. Dual-AI Deep Remove:
+      //    Step 2a: Run U2NetP semantic saliency (320x320) to locate the true
+      //    human/foreground region and reject screenshots/trees/furniture clutter.
+      emitProgress(ProcessingStage.runningInference, 0.32);
+      final infWatch = Stopwatch()..start();
+      final u2pImg = img.copyResize(
         workingOrig,
-        width: infSize.width,
-        height: infSize.height,
+        width: U2NetPModelSpec.inputSize,
+        height: U2NetPModelSpec.inputSize,
         interpolation: img.Interpolation.linear,
       );
-      Float32List? nchwInput = _imageToModnetNchw(infImg);
-
-      // 3. Run ONNX Runtime inference (Pass 1) and clean stray UI/background islands.
-      final infWatch = Stopwatch()..start();
-      final rawAlpha = ModnetService.runInferenceSync(
-        sessionAddress: request.sessionAddress,
-        nchwInput: nchwInput,
-        width: infSize.width,
-        height: infSize.height,
+      Float32List? u2pNchw = _imageToU2NetPNchw(u2pImg);
+      final u2pAlpha = ModnetService.runU2NetPSync(
+        sessionAddress: request.u2netpSessionAddress,
+        nchwInput: u2pNchw,
       );
-      infWatch.stop();
-      nchwInput = null;
+      u2pNchw = null;
       AlphaRefinementService.removeDisconnectedIslands(
-        rawAlpha,
-        infSize.width,
-        infSize.height,
+        u2pAlpha,
+        U2NetPModelSpec.inputSize,
+        U2NetPModelSpec.inputSize,
+        threshold: 0.25,
+        minRelativeArea: 0.12,
       );
 
-      // 4. Edge-aware refinement (+ Pass 2 zoomed inference if subject fills <45% of frame,
-      //    e.g., social-media screenshots with dark borders or wide outdoor scenes).
-      emitProgress(ProcessingStage.refiningEdges, 0.62);
-      final refineWatch = Stopwatch()..start();
+      // Step 2b: Check if U2NetP subject fills <48% of the frame (e.g., Instagram
+      // screenshots or wide outdoor shots). If so, run MODNet directly on the
+      // zoomed subject crop; otherwise run MODNet on the full frame.
       final refSize = _computeScaledSize(
         origW,
         origH,
         request.config.maxWorkingDimension,
       );
+      final ({int width, int height}) infSize;
+      final Float32List workingModnetAlpha;
+
+      final cropRect = _computeSubjectCropRect(
+        u2pAlpha: u2pAlpha,
+        origW: origW,
+        origH: origH,
+      );
+
+      if (cropRect != null) {
+        final cropW = cropRect.x1 - cropRect.x0;
+        final cropH = cropRect.y1 - cropRect.y0;
+        final cropped = img.copyCrop(
+          workingOrig,
+          x: cropRect.x0,
+          y: cropRect.y0,
+          width: cropW,
+          height: cropH,
+        );
+        infSize = ModnetModelSpec.computeInferenceSize(cropW, cropH);
+        final infImg = img.copyResize(
+          cropped,
+          width: infSize.width,
+          height: infSize.height,
+          interpolation: img.Interpolation.linear,
+        );
+        Float32List? nchwInput = _imageToModnetNchw(infImg);
+        final rawCropAlpha = ModnetService.runInferenceSync(
+          sessionAddress: request.sessionAddress,
+          nchwInput: nchwInput,
+          width: infSize.width,
+          height: infSize.height,
+        );
+        nchwInput = null;
+        AlphaRefinementService.removeDisconnectedIslands(
+          rawCropAlpha,
+          infSize.width,
+          infSize.height,
+        );
+        workingModnetAlpha = _placeCropAlphaInWorkingFrame(
+          cropAlpha: rawCropAlpha,
+          infWidth: infSize.width,
+          infHeight: infSize.height,
+          cropRect: cropRect,
+          origW: origW,
+          origH: origH,
+          refW: refSize.width,
+          refH: refSize.height,
+        );
+      } else {
+        infSize = ModnetModelSpec.computeInferenceSize(origW, origH);
+        final infImg = img.copyResize(
+          workingOrig,
+          width: infSize.width,
+          height: infSize.height,
+          interpolation: img.Interpolation.linear,
+        );
+        Float32List? nchwInput = _imageToModnetNchw(infImg);
+        final rawAlpha = ModnetService.runInferenceSync(
+          sessionAddress: request.sessionAddress,
+          nchwInput: nchwInput,
+          width: infSize.width,
+          height: infSize.height,
+        );
+        nchwInput = null;
+        AlphaRefinementService.removeDisconnectedIslands(
+          rawAlpha,
+          infSize.width,
+          infSize.height,
+        );
+        workingModnetAlpha = AlphaRefinementService.upsampleBicubic(
+          rawAlpha,
+          infSize.width,
+          infSize.height,
+          refSize.width,
+          refSize.height,
+        );
+      }
+      infWatch.stop();
+
+      // 3. Apply U2NetP dilated spatial gate + 3-channel RGB Guided Filter & Unmixing.
+      emitProgress(ProcessingStage.refiningEdges, 0.62);
+      final refineWatch = Stopwatch()..start();
+      final u2pWorking = AlphaRefinementService.upsampleBicubic(
+        u2pAlpha,
+        U2NetPModelSpec.inputSize,
+        U2NetPModelSpec.inputSize,
+        refSize.width,
+        refSize.height,
+      );
+      AlphaRefinementService.applySemanticSpatialGate(
+        modnetAlpha: workingModnetAlpha,
+        u2pAlphaWorking: u2pWorking,
+        width: refSize.width,
+        height: refSize.height,
+      );
+
       final guideImg = (refSize.width == origW && refSize.height == origH)
           ? workingOrig
           : img.copyResize(
@@ -169,25 +266,14 @@ class ImageProcessingService {
               interpolation: img.Interpolation.linear,
             );
 
-      final preUpsampledAlpha = _maybeRunSubjectFocusedPass(
-        workingOrig: workingOrig,
-        rawAlpha1: rawAlpha,
-        infWidth1: infSize.width,
-        infHeight1: infSize.height,
-        refWidth: refSize.width,
-        refHeight: refSize.height,
-        sessionAddress: request.sessionAddress,
-        infWatch: infWatch,
-      );
-
       const refinementService = AlphaRefinementService();
       final maps = refinementService.computeRefinementMaps(
-        rawAlpha: rawAlpha,
-        infWidth: infSize.width,
-        infHeight: infSize.height,
+        rawAlpha: workingModnetAlpha,
+        infWidth: refSize.width,
+        infHeight: refSize.height,
         guideImage: guideImg,
         config: request.config,
-        preUpsampledAlpha: preUpsampledAlpha,
+        preUpsampledAlpha: workingModnetAlpha,
       );
       refineWatch.stop();
 
@@ -347,26 +433,22 @@ class ImageProcessingService {
     return outFile.path;
   }
 
-  /// Runs a second subject-focused MODNet pass when the portrait fills less than
-  /// 45% of the frame (such as framed screenshots or wide outdoor shots).
-  static Float32List? _maybeRunSubjectFocusedPass({
-    required img.Image workingOrig,
-    required Float32List rawAlpha1,
-    required int infWidth1,
-    required int infHeight1,
-    required int refWidth,
-    required int refHeight,
-    required int sessionAddress,
-    required Stopwatch infWatch,
+  /// Returns a padded subject bounding box in original pixel coordinates when
+  /// U2NetP detects the foreground occupies < 48% of the frame area.
+  static ({int x0, int y0, int x1, int y1})? _computeSubjectCropRect({
+    required Float32List u2pAlpha,
+    required int origW,
+    required int origH,
   }) {
-    var minX = infWidth1;
-    var minY = infHeight1;
+    const size = U2NetPModelSpec.inputSize;
+    var minX = size;
+    var minY = size;
     var maxX = -1;
     var maxY = -1;
-    for (var y = 0; y < infHeight1; y++) {
-      final row = y * infWidth1;
-      for (var x = 0; x < infWidth1; x++) {
-        if (rawAlpha1[row + x] >= 0.25) {
+    for (var y = 0; y < size; y++) {
+      final row = y * size;
+      for (var x = 0; x < size; x++) {
+        if (u2pAlpha[row + x] >= 0.20) {
           if (x < minX) minX = x;
           if (x > maxX) maxX = x;
           if (y < minY) minY = y;
@@ -376,102 +458,107 @@ class ImageProcessingService {
     }
     if (maxX <= minX || maxY <= minY) return null;
 
-    final boxAreaRatio =
-        ((maxX - minX + 1) * (maxY - minY + 1)) / (infWidth1 * infHeight1);
-    if (boxAreaRatio >= 0.45) return null;
+    final areaRatio = ((maxX - minX + 1) * (maxY - minY + 1)) / (size * size);
+    if (areaRatio >= 0.48) return null;
 
-    final origW = workingOrig.width;
-    final origH = workingOrig.height;
-    final sx0 = (minX * origW / infWidth1).floor();
-    final sx1 = ((maxX + 1) * origW / infWidth1).ceil();
-    final sy0 = (minY * origH / infHeight1).floor();
-    final sy1 = ((maxY + 1) * origH / infHeight1).ceil();
+    final sx0 = (minX * origW / size).floor();
+    final sx1 = ((maxX + 1) * origW / size).ceil();
+    final sy0 = (minY * origH / size).floor();
+    final sy1 = ((maxY + 1) * origH / size).ceil();
 
     final bw = sx1 - sx0;
     final bh = sy1 - sy0;
-    if (bw < 160 || bh < 160) return null;
+    if (bw < 120 || bh < 120) return null;
 
-    final padX = (bw * 0.22).round();
-    final padY = (bh * 0.22).round();
+    final padX = (bw * 0.24).round();
+    final padY = (bh * 0.24).round();
     final cx0 = math.max(0, sx0 - padX);
     final cy0 = math.max(0, sy0 - padY);
     final cx1 = math.min(origW, sx1 + padX);
     final cy1 = math.min(origH, sy1 + padY);
-    final cropW = cx1 - cx0;
-    final cropH = cy1 - cy0;
-    if (cropW < 200 || cropH < 200) return null;
+    if ((cx1 - cx0) < 160 || (cy1 - cy0) < 160) return null;
+    return (x0: cx0, y0: cy0, x1: cx1, y1: cy1);
+  }
 
-    final cropped = img.copyCrop(
-      workingOrig,
-      x: cx0,
-      y: cy0,
-      width: cropW,
-      height: cropH,
-    );
-    final infSize2 = ModnetModelSpec.computeInferenceSize(cropW, cropH);
-    final infImg2 = img.copyResize(
-      cropped,
-      width: infSize2.width,
-      height: infSize2.height,
-      interpolation: img.Interpolation.linear,
-    );
-    final nchw2 = _imageToModnetNchw(infImg2);
-
-    infWatch.start();
-    final rawAlpha2 = ModnetService.runInferenceSync(
-      sessionAddress: sessionAddress,
-      nchwInput: nchw2,
-      width: infSize2.width,
-      height: infSize2.height,
-    );
-    infWatch.stop();
-    AlphaRefinementService.removeDisconnectedIslands(
-      rawAlpha2,
-      infSize2.width,
-      infSize2.height,
-    );
-
-    // Upsample both Pass 1 (full frame) and Pass 2 (crop) to working resolution
-    // and feather-blend Pass 2 inside the crop region.
-    final fused = AlphaRefinementService.upsampleBicubic(
-      rawAlpha1,
-      infWidth1,
-      infHeight1,
-      refWidth,
-      refHeight,
-    );
-
-    final rx0 = (cx0 * refWidth / origW).floor().clamp(0, refWidth - 1);
-    final ry0 = (cy0 * refHeight / origH).floor().clamp(0, refHeight - 1);
-    final rx1 = (cx1 * refWidth / origW).ceil().clamp(rx0 + 1, refWidth);
-    final ry1 = (cy1 * refHeight / origH).ceil().clamp(ry0 + 1, refHeight);
+  static Float32List _placeCropAlphaInWorkingFrame({
+    required Float32List cropAlpha,
+    required int infWidth,
+    required int infHeight,
+    required ({int x0, int y0, int x1, int y1}) cropRect,
+    required int origW,
+    required int origH,
+    required int refW,
+    required int refH,
+  }) {
+    final fullWorking = Float32List(refW * refH);
+    final rx0 = (cropRect.x0 * refW / origW).floor().clamp(0, refW - 1);
+    final ry0 = (cropRect.y0 * refH / origH).floor().clamp(0, refH - 1);
+    final rx1 = (cropRect.x1 * refW / origW).ceil().clamp(rx0 + 1, refW);
+    final ry1 = (cropRect.y1 * refH / origH).ceil().clamp(ry0 + 1, refH);
     final rwCrop = rx1 - rx0;
     final rhCrop = ry1 - ry0;
 
-    final cropUpsampled = AlphaRefinementService.upsampleBicubic(
-      rawAlpha2,
-      infSize2.width,
-      infSize2.height,
+    final upsampled = AlphaRefinementService.upsampleBicubic(
+      cropAlpha,
+      infWidth,
+      infHeight,
       rwCrop,
       rhCrop,
     );
-
-    const featherPx = 16.0;
     for (var y = 0; y < rhCrop; y++) {
-      final dy = math.min(y + 1, rhCrop - y).toDouble();
-      final wy = (dy / featherPx).clamp(0.0, 1.0);
-      final dstRow = (ry0 + y) * refWidth;
+      final dstRow = (ry0 + y) * refW;
       final srcRow = y * rwCrop;
       for (var x = 0; x < rwCrop; x++) {
-        final dx = math.min(x + 1, rwCrop - x).toDouble();
-        final wx = (dx / featherPx).clamp(0.0, 1.0);
-        final w = wx < wy ? wx : wy;
-        final dIdx = dstRow + rx0 + x;
-        fused[dIdx] = fused[dIdx] * (1.0 - w) + cropUpsampled[srcRow + x] * w;
+        fullWorking[dstRow + rx0 + x] = upsampled[srcRow + x];
       }
     }
+    return fullWorking;
+  }
 
-    return fused;
+  /// Converts a `320 x 320` image into ImageNet-normalized NCHW `[1, 3, 320, 320]`.
+  static Float32List _imageToU2NetPNchw(img.Image image) {
+    final w = image.width;
+    final h = image.height;
+    final planeSize = w * h;
+    final tensor = Float32List(3 * planeSize);
+    final rOffset = 0;
+    final gOffset = planeSize;
+    final bOffset = planeSize * 2;
+
+    const inv255 = 1.0 / 255.0;
+    final meanR = U2NetPModelSpec.imageMean[0];
+    final meanG = U2NetPModelSpec.imageMean[1];
+    final meanB = U2NetPModelSpec.imageMean[2];
+    final invStdR = 1.0 / U2NetPModelSpec.imageStd[0];
+    final invStdG = 1.0 / U2NetPModelSpec.imageStd[1];
+    final invStdB = 1.0 / U2NetPModelSpec.imageStd[2];
+
+    final rawData = image.data;
+    if (rawData is img.ImageDataUint8 &&
+        (image.numChannels == 3 || image.numChannels == 4)) {
+      final bytes = rawData.data;
+      final ch = image.numChannels;
+      var srcIdx = 0;
+      for (var i = 0; i < planeSize; i++) {
+        tensor[rOffset + i] = (bytes[srcIdx] * inv255 - meanR) * invStdR;
+        tensor[gOffset + i] = (bytes[srcIdx + 1] * inv255 - meanG) * invStdG;
+        tensor[bOffset + i] = (bytes[srcIdx + 2] * inv255 - meanB) * invStdB;
+        srcIdx += ch;
+      }
+      return tensor;
+    }
+
+    var i = 0;
+    for (var y = 0; y < h; y++) {
+      for (var x = 0; x < w; x++) {
+        final px = image.getPixel(x, y);
+        tensor[rOffset + i] = (px.rNormalized - meanR) * invStdR;
+        tensor[gOffset + i] = (px.gNormalized - meanG) * invStdG;
+        tensor[bOffset + i] = (px.bNormalized - meanB) * invStdB;
+        i++;
+      }
+    }
+    return tensor;
   }
 
   static ({int width, int height}) _computeScaledSize(

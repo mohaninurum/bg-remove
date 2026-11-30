@@ -7,6 +7,7 @@ import 'package:onnxruntime_v2/onnxruntime_v2.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../models/modnet_model_spec.dart';
+import '../models/u2netp_model_spec.dart';
 
 /// Exception thrown when ONNX Runtime initialization or inference fails.
 class ModnetInferenceException implements Exception {
@@ -19,23 +20,25 @@ class ModnetInferenceException implements Exception {
   String toString() => 'ModnetInferenceException: $message';
 }
 
-/// Manages the lifecycle of the single cached MODNet ONNX Runtime session.
+/// Manages the lifecycle of the cached Dual-AI ONNX Runtime sessions:
+/// - `MODNet` (`modnet.onnx`) for fine hair/edge portrait matting
+/// - `U2NetP` (`u2netp.onnx`) for semantic foreground gating on cluttered scenes
 ///
-/// The model is copied from Flutter assets to app-private storage once and
-/// loaded via `OrtSession.fromFile` so native C++ memory does not hold an extra
-/// Dart copy of the ~25 MB weights buffer.
+/// Both models are copied to app-private storage once and loaded via
+/// `OrtSession.fromFile` so native C++ memory avoids duplicate Dart weight buffers.
 class ModnetService {
-  OrtSession? _session;
+  OrtSession? _modnetSession;
+  OrtSession? _u2netpSession;
   OrtSessionOptions? _sessionOptions;
   Completer<void>? _initCompleter;
   String _executionProvider = 'CPU';
   bool _envInitialized = false;
 
-  bool get isInitialized => _session != null;
+  bool get isInitialized => _modnetSession != null && _u2netpSession != null;
   String get executionProvider => _executionProvider;
 
   int get sessionAddress {
-    final session = _session;
+    final session = _modnetSession;
     if (session == null) {
       throw const ModnetInferenceException(
         'MODNet session is not initialized.',
@@ -44,10 +47,20 @@ class ModnetService {
     return session.address;
   }
 
-  /// Initializes ONNX Runtime and loads the MODNet model once.
+  int get u2netpSessionAddress {
+    final session = _u2netpSession;
+    if (session == null) {
+      throw const ModnetInferenceException(
+        'U2NetP session is not initialized.',
+      );
+    }
+    return session.address;
+  }
+
+  /// Initializes ONNX Runtime and loads both MODNet and U2NetP models once.
   /// Concurrent calls await the same initialization future.
   Future<void> initialize() async {
-    if (_session != null) return;
+    if (isInitialized) return;
     if (_initCompleter != null) {
       return _initCompleter!.future;
     }
@@ -61,12 +74,17 @@ class ModnetService {
         _envInitialized = true;
       }
 
-      final modelFile = await _ensureModelFileOnDisk();
+      final modnetFile = await _ensureModelFileOnDisk(
+        assetPath: ModnetModelSpec.assetPath,
+        localFileName: ModnetModelSpec.localFileName,
+      );
+      final u2netpFile = await _ensureModelFileOnDisk(
+        assetPath: U2NetPModelSpec.assetPath,
+        localFileName: U2NetPModelSpec.localFileName,
+      );
 
       final options = OrtSessionOptions();
       final cpuCores = Platform.numberOfProcessors;
-      // 2-4 intra-op threads keeps big.LITTLE mobile CPUs fast without
-      // thermal throttling or thread contention.
       final intraThreads = cpuCores.clamp(2, 4);
       options.setIntraOpNumThreads(intraThreads);
       options.setInterOpNumThreads(1);
@@ -77,31 +95,48 @@ class ModnetService {
 
       _executionProvider = _configureExecutionProvider(options);
 
-      final session = OrtSession.fromFile(modelFile, options);
-      _verifyModelSignature(session);
+      final modnetSession = OrtSession.fromFile(modnetFile, options);
+      _verifySignature(
+        session: modnetSession,
+        expectedInput: ModnetModelSpec.inputName,
+        expectedOutput: ModnetModelSpec.outputName,
+        modelLabel: 'MODNet',
+      );
+
+      final u2netpSession = OrtSession.fromFile(u2netpFile, options);
+      _verifySignature(
+        session: u2netpSession,
+        expectedInput: U2NetPModelSpec.inputName,
+        expectedOutput: U2NetPModelSpec.outputName,
+        modelLabel: 'U2NetP',
+      );
 
       _sessionOptions = options;
-      _session = session;
+      _modnetSession = modnetSession;
+      _u2netpSession = u2netpSession;
       completer.complete();
     } catch (e, st) {
       _initCompleter = null;
       completer.completeError(
-        ModnetInferenceException('Failed to initialize MODNet: $e', e),
+        ModnetInferenceException('Failed to initialize AI models: $e', e),
         st,
       );
       rethrow;
     }
   }
 
-  Future<File> _ensureModelFileOnDisk() async {
+  Future<File> _ensureModelFileOnDisk({
+    required String assetPath,
+    required String localFileName,
+  }) async {
     final supportDir = await getApplicationSupportDirectory();
     final modelsDir = Directory('${supportDir.path}/models');
     if (!await modelsDir.exists()) {
       await modelsDir.create(recursive: true);
     }
 
-    final targetFile = File('${modelsDir.path}/${ModnetModelSpec.localFileName}');
-    final assetData = await rootBundle.load(ModnetModelSpec.assetPath);
+    final targetFile = File('${modelsDir.path}/$localFileName');
+    final assetData = await rootBundle.load(assetPath);
     final expectedLength = assetData.lengthInBytes;
 
     if (await targetFile.exists() &&
@@ -170,32 +205,67 @@ class ModnetService {
     return 'CPU (${Platform.numberOfProcessors.clamp(2, 4)} threads)';
   }
 
-  void _verifyModelSignature(OrtSession session) {
-    if (!session.inputNames.contains(ModnetModelSpec.inputName)) {
+  void _verifySignature({
+    required OrtSession session,
+    required String expectedInput,
+    required String expectedOutput,
+    required String modelLabel,
+  }) {
+    if (!session.inputNames.contains(expectedInput)) {
       throw ModnetInferenceException(
-        'Unexpected MODNet input names: ${session.inputNames}. '
-        'Expected "${ModnetModelSpec.inputName}".',
+        'Unexpected $modelLabel input names: ${session.inputNames}. '
+        'Expected "$expectedInput".',
       );
     }
-    if (!session.outputNames.contains(ModnetModelSpec.outputName)) {
+    if (!session.outputNames.contains(expectedOutput)) {
       throw ModnetInferenceException(
-        'Unexpected MODNet output names: ${session.outputNames}. '
-        'Expected "${ModnetModelSpec.outputName}".',
+        'Unexpected $modelLabel output names: ${session.outputNames}. '
+        'Expected "$expectedOutput".',
       );
     }
   }
 
-  /// Runs synchronous MODNet inference inside a worker isolate using the shared
-  /// native `OrtSession` pointer address.
-  ///
-  /// [nchwInput] must be a `Float32List` of length `3 * width * height` in
-  /// NCHW RGB order normalized to `[-1.0, 1.0]`.
-  /// Returns a flat `Float32List` alpha matte of length `width * height` in `[0.0, 1.0]`.
+  /// Runs synchronous MODNet inference inside a worker isolate.
   static Float32List runInferenceSync({
     required int sessionAddress,
     required Float32List nchwInput,
     required int width,
     required int height,
+  }) =>
+      _runSingleChannelOutputSync(
+        sessionAddress: sessionAddress,
+        inputName: ModnetModelSpec.inputName,
+        outputName: ModnetModelSpec.outputName,
+        nchwInput: nchwInput,
+        width: width,
+        height: height,
+        minMaxNormalize: false,
+      );
+
+  /// Runs synchronous U2NetP semantic saliency inference (`320 x 320`) inside
+  /// a worker isolate and min-max normalizes the output mask to `[0.0, 1.0]`.
+  static Float32List runU2NetPSync({
+    required int sessionAddress,
+    required Float32List nchwInput,
+  }) =>
+      _runSingleChannelOutputSync(
+        sessionAddress: sessionAddress,
+        inputName: U2NetPModelSpec.inputName,
+        outputName: U2NetPModelSpec.outputName,
+        nchwInput: nchwInput,
+        width: U2NetPModelSpec.inputSize,
+        height: U2NetPModelSpec.inputSize,
+        minMaxNormalize: true,
+      );
+
+  static Float32List _runSingleChannelOutputSync({
+    required int sessionAddress,
+    required String inputName,
+    required String outputName,
+    required Float32List nchwInput,
+    required int width,
+    required int height,
+    required bool minMaxNormalize,
   }) {
     final session = OrtSession.fromAddress(sessionAddress);
     OrtValueTensor? inputTensor;
@@ -210,30 +280,49 @@ class ModnetService {
       runOptions = OrtRunOptions();
       outputs = session.run(
         runOptions,
-        {ModnetModelSpec.inputName: inputTensor},
-        [ModnetModelSpec.outputName],
+        {inputName: inputTensor},
+        [outputName],
       );
 
       if (outputs.isEmpty || outputs.first == null) {
         throw const ModnetInferenceException(
-          'MODNet returned an empty output tensor.',
+          'ONNX model returned an empty output tensor.',
         );
       }
 
       final outputTensor = outputs.first! as OrtValueTensor;
       final nested = outputTensor.value as List;
-      // Output shape is [1, 1, height, width].
       final rows = nested[0][0] as List;
       final outHeight = rows.length;
       final outWidth = (rows[0] as List).length;
       final alpha = Float32List(outWidth * outHeight);
 
       var idx = 0;
+      var minVal = double.infinity;
+      var maxVal = double.negativeInfinity;
       for (var y = 0; y < outHeight; y++) {
         final row = rows[y] as List;
         for (var x = 0; x < outWidth; x++) {
           final v = (row[x] as num).toDouble();
-          alpha[idx++] = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+          if (minMaxNormalize) {
+            if (v < minVal) minVal = v;
+            if (v > maxVal) maxVal = v;
+            alpha[idx++] = v;
+          } else {
+            alpha[idx++] = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+          }
+        }
+      }
+
+      if (minMaxNormalize) {
+        final span = maxVal - minVal;
+        if (span > 1e-6) {
+          final invSpan = 1.0 / span;
+          for (var i = 0; i < alpha.length; i++) {
+            alpha[i] = ((alpha[i] - minVal) * invSpan).clamp(0.0, 1.0);
+          }
+        } else {
+          alpha.fillRange(0, alpha.length, 0.0);
         }
       }
       return alpha;
@@ -248,13 +337,18 @@ class ModnetService {
     }
   }
 
-  /// Releases the cached ONNX Runtime session and environment.
+  /// Releases the cached ONNX Runtime sessions and environment.
   Future<void> dispose() async {
-    final session = _session;
-    _session = null;
+    final modnet = _modnetSession;
+    final u2netp = _u2netpSession;
+    _modnetSession = null;
+    _u2netpSession = null;
     _initCompleter = null;
-    if (session != null) {
-      await session.release();
+    if (modnet != null) {
+      await modnet.release();
+    }
+    if (u2netp != null) {
+      await u2netp.release();
     }
     _sessionOptions?.release();
     _sessionOptions = null;
