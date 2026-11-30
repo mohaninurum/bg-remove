@@ -25,16 +25,17 @@ class ModnetInferenceException implements Exception {
 /// - `U2NetP` (`u2netp.onnx`) for semantic foreground gating on cluttered scenes
 ///
 /// Both models are copied to app-private storage once and loaded via
-/// `OrtSession.fromFile` so native C++ memory avoids duplicate Dart weight buffers.
+/// `OrtSession.fromFile` with independent `OrtSessionOptions` instances.
 class ModnetService {
   OrtSession? _modnetSession;
   OrtSession? _u2netpSession;
-  OrtSessionOptions? _sessionOptions;
+  OrtSessionOptions? _modnetOptions;
+  OrtSessionOptions? _u2netpOptions;
   Completer<void>? _initCompleter;
   String _executionProvider = 'CPU';
   bool _envInitialized = false;
 
-  bool get isInitialized => _modnetSession != null && _u2netpSession != null;
+  bool get isInitialized => _modnetSession != null;
   String get executionProvider => _executionProvider;
 
   int get sessionAddress {
@@ -47,17 +48,11 @@ class ModnetService {
     return session.address;
   }
 
-  int get u2netpSessionAddress {
-    final session = _u2netpSession;
-    if (session == null) {
-      throw const ModnetInferenceException(
-        'U2NetP session is not initialized.',
-      );
-    }
-    return session.address;
-  }
+  /// Nullable so if the optional U2NetP gate fails on constrained devices,
+  /// background removal still runs cleanly with MODNet alone.
+  int? get u2netpSessionAddress => _u2netpSession?.address;
 
-  /// Initializes ONNX Runtime and loads both MODNet and U2NetP models once.
+  /// Initializes ONNX Runtime and loads MODNet + U2NetP models once.
   /// Concurrent calls await the same initialization future.
   Future<void> initialize() async {
     if (isInitialized) return;
@@ -78,42 +73,39 @@ class ModnetService {
         assetPath: ModnetModelSpec.assetPath,
         localFileName: ModnetModelSpec.localFileName,
       );
-      final u2netpFile = await _ensureModelFileOnDisk(
-        assetPath: U2NetPModelSpec.assetPath,
-        localFileName: U2NetPModelSpec.localFileName,
-      );
 
-      final options = OrtSessionOptions();
-      final cpuCores = Platform.numberOfProcessors;
-      final intraThreads = cpuCores.clamp(2, 4);
-      options.setIntraOpNumThreads(intraThreads);
-      options.setInterOpNumThreads(1);
-      options.setSessionExecutionMode(OrtSessionExecutionMode.ortSequential);
-      options.setSessionGraphOptimizationLevel(
-        GraphOptimizationLevel.ortEnableAll,
-      );
-
-      _executionProvider = _configureExecutionProvider(options);
-
-      final modnetSession = OrtSession.fromFile(modnetFile, options);
+      final modnetOptions = _createSafeSessionOptions();
+      final modnetSession = OrtSession.fromFile(modnetFile, modnetOptions);
       _verifySignature(
         session: modnetSession,
         expectedInput: ModnetModelSpec.inputName,
         expectedOutput: ModnetModelSpec.outputName,
         modelLabel: 'MODNet',
       );
-
-      final u2netpSession = OrtSession.fromFile(u2netpFile, options);
-      _verifySignature(
-        session: u2netpSession,
-        expectedInput: U2NetPModelSpec.inputName,
-        expectedOutput: U2NetPModelSpec.outputName,
-        modelLabel: 'U2NetP',
-      );
-
-      _sessionOptions = options;
+      _modnetOptions = modnetOptions;
       _modnetSession = modnetSession;
-      _u2netpSession = u2netpSession;
+
+      // Load U2NetP with its own dedicated OrtSessionOptions (never share EP
+      // state across two OrtSession instances).
+      try {
+        final u2netpFile = await _ensureModelFileOnDisk(
+          assetPath: U2NetPModelSpec.assetPath,
+          localFileName: U2NetPModelSpec.localFileName,
+        );
+        final u2netpOptions = _createSafeSessionOptions();
+        final u2netpSession = OrtSession.fromFile(u2netpFile, u2netpOptions);
+        _verifySignature(
+          session: u2netpSession,
+          expectedInput: U2NetPModelSpec.inputName,
+          expectedOutput: U2NetPModelSpec.outputName,
+          modelLabel: 'U2NetP',
+        );
+        _u2netpOptions = u2netpOptions;
+        _u2netpSession = u2netpSession;
+      } catch (_) {
+        // Proceed gracefully with MODNet-only if U2NetP is unavailable.
+      }
+
       completer.complete();
     } catch (e, st) {
       _initCompleter = null;
@@ -123,6 +115,20 @@ class ModnetService {
       );
       rethrow;
     }
+  }
+
+  OrtSessionOptions _createSafeSessionOptions() {
+    final options = OrtSessionOptions();
+    final cpuCores = Platform.numberOfProcessors;
+    final intraThreads = cpuCores.clamp(2, 4);
+    options.setIntraOpNumThreads(intraThreads);
+    options.setInterOpNumThreads(1);
+    options.setSessionExecutionMode(OrtSessionExecutionMode.ortSequential);
+    options.setSessionGraphOptimizationLevel(
+      GraphOptimizationLevel.ortEnableAll,
+    );
+    _executionProvider = _configureExecutionProvider(options, intraThreads);
+    return options;
   }
 
   Future<File> _ensureModelFileOnDisk({
@@ -156,7 +162,10 @@ class ModnetService {
     return tempFile.rename(targetFile.path);
   }
 
-  String _configureExecutionProvider(OrtSessionOptions options) {
+  String _configureExecutionProvider(
+    OrtSessionOptions options,
+    int intraThreads,
+  ) {
     final available = OrtEnv.instance.availableProviders();
 
     if (Platform.isIOS || Platform.isMacOS) {
@@ -166,43 +175,20 @@ class ModnetService {
             return 'CoreML + CPU';
           }
         } catch (_) {
-          // Fall through to XNNPACK / CPU.
-        }
-      }
-    }
-
-    if (Platform.isAndroid) {
-      // Prefer XNNPACK (exact IEEE-754 FP32 ARM NEON) over NNAPI on Android:
-      // vendor NNAPI drivers frequently relax FP16 precision or split MODNet
-      // Resize/InstanceNormalization subgraphs, causing both slower inference
-      // and false-positive background retention on cluttered outdoor scenes.
-      if (available.contains(OrtProvider.xnnpack)) {
-        try {
-          if (options.appendXnnpackProvider()) {
-            return 'XNNPACK (FP32)';
-          }
-        } catch (_) {
           // Fall through to CPU.
         }
       }
     }
 
-    if (available.contains(OrtProvider.xnnpack)) {
-      try {
-        if (options.appendXnnpackProvider()) {
-          return 'XNNPACK';
-        }
-      } catch (_) {
-        // Fall through to default CPU.
-      }
-    }
-
+    // Use standard ORT CPU provider (ARM64 NEON MLAS kernels on Android).
+    // Avoids Android XNNPACK threadpool SIGABRT conflicts and vendor NNAPI
+    // FP16 precision relaxation on cluttered outdoor scenes.
     try {
       options.appendCPUProvider(CPUFlags.useArena);
     } catch (_) {
       // CPU provider is always registered by default if explicit append fails.
     }
-    return 'CPU (${Platform.numberOfProcessors.clamp(2, 4)} threads)';
+    return 'CPU FP32 ($intraThreads threads)';
   }
 
   void _verifySignature({
@@ -350,8 +336,10 @@ class ModnetService {
     if (u2netp != null) {
       await u2netp.release();
     }
-    _sessionOptions?.release();
-    _sessionOptions = null;
+    _modnetOptions?.release();
+    _modnetOptions = null;
+    _u2netpOptions?.release();
+    _u2netpOptions = null;
     if (_envInitialized) {
       OrtEnv.instance.release();
       _envInitialized = false;

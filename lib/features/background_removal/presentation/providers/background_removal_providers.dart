@@ -106,7 +106,8 @@ class BackgroundRemovalState {
 class BackgroundRemovalController extends Notifier<BackgroundRemovalState> {
   @override
   BackgroundRemovalState build() {
-    Future.microtask(initializeModel);
+    // Let the first Flutter frame render smoothly before warming up native ONNX models.
+    Future.delayed(const Duration(milliseconds: 350), initializeModel);
     return const BackgroundRemovalState();
   }
 

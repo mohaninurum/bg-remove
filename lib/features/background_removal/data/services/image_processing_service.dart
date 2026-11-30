@@ -35,7 +35,7 @@ class IsolateProcessingRequest {
     required this.sourcePath,
     required this.outputPngPath,
     required this.sessionAddress,
-    required this.u2netpSessionAddress,
+    this.u2netpSessionAddress,
     required this.executionProvider,
     required this.config,
     required this.sendPort,
@@ -44,7 +44,7 @@ class IsolateProcessingRequest {
   final String sourcePath;
   final String outputPngPath;
   final int sessionAddress;
-  final int u2netpSessionAddress;
+  final int? u2netpSessionAddress;
   final String executionProvider;
   final AlphaRefinementConfig config;
   final SendPort sendPort;
@@ -142,19 +142,22 @@ class ImageProcessingService {
           ? _computeLowLightGamma(u2pImg)
           : 1.0;
 
-      Float32List? u2pNchw = _imageToU2NetPNchw(u2pImg, gamma: aiGamma);
-      final u2pAlpha = ModnetService.runU2NetPSync(
-        sessionAddress: request.u2netpSessionAddress,
-        nchwInput: u2pNchw,
-      );
-      u2pNchw = null;
-      AlphaRefinementService.removeDisconnectedIslands(
-        u2pAlpha,
-        U2NetPModelSpec.inputSize,
-        U2NetPModelSpec.inputSize,
-        threshold: 0.25,
-        minRelativeArea: 0.12,
-      );
+      Float32List? u2pAlpha;
+      if (request.u2netpSessionAddress != null) {
+        Float32List? u2pNchw = _imageToU2NetPNchw(u2pImg, gamma: aiGamma);
+        u2pAlpha = ModnetService.runU2NetPSync(
+          sessionAddress: request.u2netpSessionAddress!,
+          nchwInput: u2pNchw,
+        );
+        u2pNchw = null;
+        AlphaRefinementService.removeDisconnectedIslands(
+          u2pAlpha,
+          U2NetPModelSpec.inputSize,
+          U2NetPModelSpec.inputSize,
+          threshold: 0.25,
+          minRelativeArea: 0.12,
+        );
+      }
 
       // Step 2b: Check if U2NetP subject fills <48% of the frame (e.g., Instagram
       // screenshots or wide outdoor shots). If so, run MODNet directly on the
@@ -167,11 +170,13 @@ class ImageProcessingService {
       final ({int width, int height}) infSize;
       final Float32List workingModnetAlpha;
 
-      final cropRect = _computeSubjectCropRect(
-        u2pAlpha: u2pAlpha,
-        origW: origW,
-        origH: origH,
-      );
+      final cropRect = u2pAlpha != null
+          ? _computeSubjectCropRect(
+              u2pAlpha: u2pAlpha,
+              origW: origW,
+              origH: origH,
+            )
+          : null;
 
       if (cropRect != null) {
         final cropW = cropRect.x1 - cropRect.x0;
@@ -243,19 +248,21 @@ class ImageProcessingService {
       // 3. Apply U2NetP dilated spatial gate + 3-channel RGB Guided Filter & Unmixing.
       emitProgress(ProcessingStage.refiningEdges, 0.62);
       final refineWatch = Stopwatch()..start();
-      final u2pWorking = AlphaRefinementService.upsampleBicubic(
-        u2pAlpha,
-        U2NetPModelSpec.inputSize,
-        U2NetPModelSpec.inputSize,
-        refSize.width,
-        refSize.height,
-      );
-      AlphaRefinementService.applySemanticSpatialGate(
-        modnetAlpha: workingModnetAlpha,
-        u2pAlphaWorking: u2pWorking,
-        width: refSize.width,
-        height: refSize.height,
-      );
+      if (u2pAlpha != null) {
+        final u2pWorking = AlphaRefinementService.upsampleBicubic(
+          u2pAlpha,
+          U2NetPModelSpec.inputSize,
+          U2NetPModelSpec.inputSize,
+          refSize.width,
+          refSize.height,
+        );
+        AlphaRefinementService.applySemanticSpatialGate(
+          modnetAlpha: workingModnetAlpha,
+          u2pAlphaWorking: u2pWorking,
+          width: refSize.width,
+          height: refSize.height,
+        );
+      }
 
       final guideImg = (refSize.width == origW && refSize.height == origH)
           ? workingOrig
