@@ -1,0 +1,114 @@
+name: Flutter CI/CD
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build_and_release:
+    name: Build & Release Android APK
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Extract version from pubspec.yaml
+        id: extract_version
+        run: |
+          VERSION=$(grep '^version:' pubspec.yaml | head -n 1 | awk '{print $2}' | tr -d '\r')
+          if [ -z "$VERSION" ]; then
+            echo "Failed to extract version from pubspec.yaml"
+            exit 1
+          fi
+          SAFE_TAG_VERSION=$(echo "$VERSION" | sed 's/+/-/g')
+          echo "project_version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "safe_tag_version=$SAFE_TAG_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Extracted version: $VERSION (tag: v$SAFE_TAG_VERSION)"
+
+      - name: Verify or download MODNet ONNX model
+        run: |
+          MODEL_PATH="assets/models/modnet.onnx"
+          if [ ! -f "$MODEL_PATH" ] || [ "$(wc -c < "$MODEL_PATH")" -lt 1000000 ]; then
+            echo "MODNet model missing or LFS pointer detected; downloading from Xenova/modnet..."
+            mkdir -p assets/models
+            curl -fL --retry 3 "https://huggingface.co/Xenova/modnet/resolve/main/onnx/model.onnx" -o "$MODEL_PATH"
+          fi
+          ls -lh "$MODEL_PATH"
+
+      - name: Install Flutter dependencies
+        run: flutter pub get
+
+      - name: Run Flutter Analyze
+        run: flutter analyze
+
+      - name: Build Android Split APKs (arm64-v8a, armeabi-v7a, x86_64)
+        run: flutter build apk --release --split-per-abi
+
+      - name: Build Android Universal APK
+        run: flutter build apk --release
+
+      - name: Prepare release artifacts
+        run: |
+          mkdir -p release_apks
+          VER="${{ steps.extract_version.outputs.safe_tag_version }}"
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "release_apks/bg_remove_offline-v${VER}-arm64-v8a.apk"
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "release_apks/bg_remove_offline-v${VER}-armeabi-v7a.apk"
+          cp build/app/outputs/flutter-apk/app-release.apk "release_apks/bg_remove_offline-v${VER}-universal.apk"
+          ls -lh release_apks/
+
+      - name: Upload APK build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release-apks-v${{ steps.extract_version.outputs.safe_tag_version }}
+          path: release_apks/*.apk
+          retention-days: 14
+
+      - name: Create or update GitHub Release
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.extract_version.outputs.safe_tag_version }}
+          name: Release v${{ steps.extract_version.outputs.project_version }}
+          body: |
+            Automated offline Android release for version `${{ steps.extract_version.outputs.project_version }}`.
+
+            - **Recommended for modern phones:** `bg_remove_offline-v${{ steps.extract_version.outputs.safe_tag_version }}-arm64-v8a.apk`
+            - **Older 32-bit devices:** `bg_remove_offline-v${{ steps.extract_version.outputs.safe_tag_version }}-armeabi-v7a.apk`
+            - **All architectures:** `bg_remove_offline-v${{ steps.extract_version.outputs.safe_tag_version }}-universal.apk`
+          files: |
+            release_apks/bg_remove_offline-v${{ steps.extract_version.outputs.safe_tag_version }}-arm64-v8a.apk
+            release_apks/bg_remove_offline-v${{ steps.extract_version.outputs.safe_tag_version }}-armeabi-v7a.apk
+            release_apks/bg_remove_offline-v${{ steps.extract_version.outputs.safe_tag_version }}-universal.apk
+          overwrite_files: true
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
