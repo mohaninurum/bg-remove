@@ -165,9 +165,109 @@ class AlphaRefinementService {
     }
   }
 
+  /// Copies inner border rows/columns outward into the outer [borderPx] pixels
+  /// using `max` continuity so subjects touching frame edges never suffer
+  /// segmentation boundary padding dips.
+  static void clampMaskBorder(
+    Float32List mask,
+    int width,
+    int height, {
+    int borderPx = 2,
+  }) {
+    if (width <= borderPx * 2 || height <= borderPx * 2) return;
+    final topRef = borderPx;
+    final bottomRef = height - 1 - borderPx;
+    for (var y = 0; y < borderPx; y++) {
+      final topRow = y * width;
+      final topRefRow = topRef * width;
+      final botRow = (height - 1 - y) * width;
+      final botRefRow = bottomRef * width;
+      for (var x = 0; x < width; x++) {
+        if (mask[topRefRow + x] > mask[topRow + x]) {
+          mask[topRow + x] = mask[topRefRow + x];
+        }
+        if (mask[botRefRow + x] > mask[botRow + x]) {
+          mask[botRow + x] = mask[botRefRow + x];
+        }
+      }
+    }
+
+    final leftRef = borderPx;
+    final rightRef = width - 1 - borderPx;
+    for (var y = 0; y < height; y++) {
+      final row = y * width;
+      final lVal = mask[row + leftRef];
+      final rVal = mask[row + rightRef];
+      for (var x = 0; x < borderPx; x++) {
+        if (lVal > mask[row + x]) mask[row + x] = lVal;
+        if (rVal > mask[row + width - 1 - x]) mask[row + width - 1 - x] = rVal;
+      }
+    }
+  }
+
+  /// Protects solid interior human body/clothing pixels using an eroded core of
+  /// `PP-HumanSeg`, then applies a Dual-Zone Human Gate:
+  /// - Tight core zone (`~4px` @ 1024px) keeps bodies, clothes, and hair roots 100%.
+  /// - Outer hair halo zone (`~20px` @ 1024px) preserves fine high-confidence hair
+  ///   strands while suppressing diffuse outdoor trees, towers, sky, and benches.
+  static void applyHumanBodyRescueAndDualZoneGate({
+    required Float32List modnetAlpha,
+    required Float32List humanSegWorking,
+    required int width,
+    required int height,
+  }) {
+    final count = width * height;
+    if (count == 0) return;
+
+    final sat = Float64List((width + 1) * (height + 1));
+
+    // Step 1: Interior human core rescue so dark pants, shirts, and limbs are
+    // never cut off or thinned even where MODNet dips inside textured fabrics.
+    final highBody = Float32List(count);
+    for (var i = 0; i < count; i++) {
+      highBody[i] = humanSegWorking[i] > 0.68 ? 1.0 : 0.0;
+    }
+    final erodedCore = _boxFilterStatic(highBody, width, height, 4, sat);
+
+    for (var i = 0; i < count; i++) {
+      final coreStrength = ((erodedCore[i] - 0.84) / 0.16).clamp(0.0, 1.0);
+      final ppWeight = ((humanSegWorking[i] - 0.30) / 0.45).clamp(0.0, 1.0);
+      final rescue = coreStrength * ppWeight;
+      if (rescue > modnetAlpha[i]) {
+        modnetAlpha[i] = rescue;
+      }
+    }
+
+    // Step 2: Dual-Zone Human Gate.
+    final maxDim = width > height ? width : height;
+    final rTight = ((4 * maxDim) / 1024.0).round().clamp(3, 8);
+    final rHalo = ((20 * maxDim) / 1024.0).round().clamp(8, 28);
+
+    final binTight = Float32List(count);
+    final binHalo = Float32List(count);
+    for (var i = 0; i < count; i++) {
+      final h = humanSegWorking[i];
+      binTight[i] = h > 0.24 ? 1.0 : 0.0;
+      binHalo[i] = h > 0.14 ? 1.0 : 0.0;
+    }
+
+    final tightBox = _boxFilterStatic(binTight, width, height, rTight, sat);
+    final haloBox = _boxFilterStatic(binHalo, width, height, rHalo, sat);
+
+    for (var i = 0; i < count; i++) {
+      final tightGate = (tightBox[i] * 8.0).clamp(0.0, 1.0);
+      final haloGate = (haloBox[i] * 7.0).clamp(0.0, 1.0);
+      final haloOnly = haloGate > tightGate ? (haloGate - tightGate) : 0.0;
+
+      final m = modnetAlpha[i];
+      final strandKeep = ((m - 0.38) / 0.38).clamp(0.0, 1.0);
+      final gate = (tightGate + haloOnly * strandKeep).clamp(0.0, 1.0);
+      modnetAlpha[i] = m * gate;
+    }
+  }
+
   /// Applies a dilated semantic gate from U2NetP (`u2pAlpha` upsampled to
-  /// `w x h`) to suppress faraway false positives (trees, logs, UI borders)
-  /// while keeping 100% of MODNet's crisp hair detail near the subject.
+  /// `w x h`) as non-human object fallback while keeping MODNet's crisp detail.
   static void applySemanticSpatialGate({
     required Float32List modnetAlpha,
     required Float32List u2pAlphaWorking,
@@ -189,9 +289,7 @@ class AlphaRefinementService {
     for (var i = 0; i < count; i++) {
       final gate = (uDilated[i] * 8.0).clamp(0.0, 1.0);
       final m = modnetAlpha[i];
-      // Preserve extremely high-confidence core only softly if gate is low;
-      // zero out distant tree/ground/border clutter outside the dilated subject.
-      final softFloor = m > 0.96 ? 0.5 : 0.0;
+      final softFloor = m > 0.97 ? 0.90 : 0.0;
       final weight = gate > softFloor ? gate : softFloor;
       modnetAlpha[i] = m * weight;
     }

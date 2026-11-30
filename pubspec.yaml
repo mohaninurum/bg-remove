@@ -67,6 +67,7 @@ flutter:
   assets:
     - assets/models/modnet.onnx
     - assets/models/u2netp.onnx
+    - assets/models/pphumanseg.onnx
 
   # An image asset can refer to one or more resolution-specific "variants", see
   # https://flutter.dev/to/resolution-aware-images

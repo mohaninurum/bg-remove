@@ -7,6 +7,7 @@ import 'package:onnxruntime_v2/onnxruntime_v2.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../models/modnet_model_spec.dart';
+import '../models/pphumanseg_model_spec.dart';
 import '../models/u2netp_model_spec.dart';
 
 /// Exception thrown when ONNX Runtime initialization or inference fails.
@@ -20,16 +21,20 @@ class ModnetInferenceException implements Exception {
   String toString() => 'ModnetInferenceException: $message';
 }
 
-/// Manages the lifecycle of the cached Dual-AI ONNX Runtime sessions:
+/// Manages the lifecycle of the cached Triple-AI ONNX Runtime sessions:
 /// - `MODNet` (`modnet.onnx`) for fine hair/edge portrait matting
-/// - `U2NetP` (`u2netp.onnx`) for semantic foreground gating on cluttered scenes
+/// - `PP-HumanSeg` (`pphumanseg.onnx`) for ultra-fast outdoor human silhouette
+///   gating & interior body protection
+/// - `U2NetP` (`u2netp.onnx`) for non-human object fallback gating
 ///
-/// Both models are copied to app-private storage once and loaded via
+/// Models are copied to app-private storage once and loaded via
 /// `OrtSession.fromFile` with independent `OrtSessionOptions` instances.
 class ModnetService {
   OrtSession? _modnetSession;
+  OrtSession? _ppHumanSegSession;
   OrtSession? _u2netpSession;
   OrtSessionOptions? _modnetOptions;
+  OrtSessionOptions? _ppHumanSegOptions;
   OrtSessionOptions? _u2netpOptions;
   Completer<void>? _initCompleter;
   String _executionProvider = 'CPU';
@@ -48,11 +53,15 @@ class ModnetService {
     return session.address;
   }
 
+  /// Nullable so if the optional PP-HumanSeg gate is unavailable, background
+  /// removal falls back gracefully to U2NetP / MODNet.
+  int? get ppHumanSegSessionAddress => _ppHumanSegSession?.address;
+
   /// Nullable so if the optional U2NetP gate fails on constrained devices,
   /// background removal still runs cleanly with MODNet alone.
   int? get u2netpSessionAddress => _u2netpSession?.address;
 
-  /// Initializes ONNX Runtime and loads MODNet + U2NetP models once.
+  /// Initializes ONNX Runtime and loads AI models once.
   /// Concurrent calls await the same initialization future.
   Future<void> initialize() async {
     if (isInitialized) return;
@@ -85,25 +94,28 @@ class ModnetService {
       _modnetOptions = modnetOptions;
       _modnetSession = modnetSession;
 
-      // Load U2NetP with its own dedicated OrtSessionOptions (never share EP
-      // state across two OrtSession instances).
-      try {
-        final u2netpFile = await _ensureModelFileOnDisk(
-          assetPath: U2NetPModelSpec.assetPath,
-          localFileName: U2NetPModelSpec.localFileName,
-        );
-        final u2netpOptions = _createSafeSessionOptions();
-        final u2netpSession = OrtSession.fromFile(u2netpFile, u2netpOptions);
-        _verifySignature(
-          session: u2netpSession,
-          expectedInput: U2NetPModelSpec.inputName,
-          expectedOutput: U2NetPModelSpec.outputName,
-          modelLabel: 'U2NetP',
-        );
-        _u2netpOptions = u2netpOptions;
-        _u2netpSession = u2netpSession;
-      } catch (_) {
-        // Proceed gracefully with MODNet-only if U2NetP is unavailable.
+      final ppLoaded = await _loadOptionalSession(
+        assetPath: PPHumanSegModelSpec.assetPath,
+        localFileName: PPHumanSegModelSpec.localFileName,
+        expectedInput: PPHumanSegModelSpec.inputName,
+        expectedOutput: PPHumanSegModelSpec.outputName,
+        modelLabel: 'PPHumanSeg',
+      );
+      if (ppLoaded != null) {
+        _ppHumanSegOptions = ppLoaded.$1;
+        _ppHumanSegSession = ppLoaded.$2;
+      }
+
+      final u2pLoaded = await _loadOptionalSession(
+        assetPath: U2NetPModelSpec.assetPath,
+        localFileName: U2NetPModelSpec.localFileName,
+        expectedInput: U2NetPModelSpec.inputName,
+        expectedOutput: U2NetPModelSpec.outputName,
+        modelLabel: 'U2NetP',
+      );
+      if (u2pLoaded != null) {
+        _u2netpOptions = u2pLoaded.$1;
+        _u2netpSession = u2pLoaded.$2;
       }
 
       completer.complete();
@@ -114,6 +126,32 @@ class ModnetService {
         st,
       );
       rethrow;
+    }
+  }
+
+  Future<(OrtSessionOptions, OrtSession)?> _loadOptionalSession({
+    required String assetPath,
+    required String localFileName,
+    required String expectedInput,
+    required String expectedOutput,
+    required String modelLabel,
+  }) async {
+    try {
+      final file = await _ensureModelFileOnDisk(
+        assetPath: assetPath,
+        localFileName: localFileName,
+      );
+      final options = _createSafeSessionOptions();
+      final session = OrtSession.fromFile(file, options);
+      _verifySignature(
+        session: session,
+        expectedInput: expectedInput,
+        expectedOutput: expectedOutput,
+        modelLabel: modelLabel,
+      );
+      return (options, session);
+    } catch (_) {
+      return null;
     }
   }
 
@@ -228,6 +266,24 @@ class ModnetService {
         minMaxNormalize: false,
       );
 
+  /// Runs synchronous PP-HumanSeg (`192 x 192`) human silhouette segmentation
+  /// inside a worker isolate and extracts channel `1` (already softmaxed
+  /// human probability `[0.0, 1.0]`).
+  static Float32List runPPHumanSegSync({
+    required int sessionAddress,
+    required Float32List nchwInput,
+  }) =>
+      _runSingleChannelOutputSync(
+        sessionAddress: sessionAddress,
+        inputName: PPHumanSegModelSpec.inputName,
+        outputName: PPHumanSegModelSpec.outputName,
+        nchwInput: nchwInput,
+        width: PPHumanSegModelSpec.inputSize,
+        height: PPHumanSegModelSpec.inputSize,
+        channelIndex: PPHumanSegModelSpec.humanClassIndex,
+        minMaxNormalize: false,
+      );
+
   /// Runs synchronous U2NetP semantic saliency inference (`320 x 320`) inside
   /// a worker isolate and min-max normalizes the output mask to `[0.0, 1.0]`.
   static Float32List runU2NetPSync({
@@ -251,6 +307,7 @@ class ModnetService {
     required Float32List nchwInput,
     required int width,
     required int height,
+    int channelIndex = 0,
     required bool minMaxNormalize,
   }) {
     final session = OrtSession.fromAddress(sessionAddress);
@@ -278,7 +335,7 @@ class ModnetService {
 
       final outputTensor = outputs.first! as OrtValueTensor;
       final nested = outputTensor.value as List;
-      final rows = nested[0][0] as List;
+      final rows = nested[0][channelIndex] as List;
       final outHeight = rows.length;
       final outWidth = (rows[0] as List).length;
       final alpha = Float32List(outWidth * outHeight);
@@ -326,18 +383,25 @@ class ModnetService {
   /// Releases the cached ONNX Runtime sessions and environment.
   Future<void> dispose() async {
     final modnet = _modnetSession;
+    final ppHumanSeg = _ppHumanSegSession;
     final u2netp = _u2netpSession;
     _modnetSession = null;
+    _ppHumanSegSession = null;
     _u2netpSession = null;
     _initCompleter = null;
     if (modnet != null) {
       await modnet.release();
+    }
+    if (ppHumanSeg != null) {
+      await ppHumanSeg.release();
     }
     if (u2netp != null) {
       await u2netp.release();
     }
     _modnetOptions?.release();
     _modnetOptions = null;
+    _ppHumanSegOptions?.release();
+    _ppHumanSegOptions = null;
     _u2netpOptions?.release();
     _u2netpOptions = null;
     if (_envInitialized) {

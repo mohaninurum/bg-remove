@@ -9,6 +9,7 @@ import '../../domain/entities/background_removal_result.dart';
 import '../../domain/entities/matting_metrics.dart';
 import '../models/alpha_refinement_config.dart';
 import '../models/modnet_model_spec.dart';
+import '../models/pphumanseg_model_spec.dart';
 import '../models/u2netp_model_spec.dart';
 import 'alpha_refinement_service.dart';
 import 'modnet_service.dart';
@@ -35,6 +36,7 @@ class IsolateProcessingRequest {
     required this.sourcePath,
     required this.outputPngPath,
     required this.sessionAddress,
+    this.ppHumanSegSessionAddress,
     this.u2netpSessionAddress,
     required this.executionProvider,
     required this.config,
@@ -44,6 +46,7 @@ class IsolateProcessingRequest {
   final String sourcePath;
   final String outputPngPath;
   final int sessionAddress;
+  final int? ppHumanSegSessionAddress;
   final int? u2netpSessionAddress;
   final String executionProvider;
   final AlphaRefinementConfig config;
@@ -127,23 +130,66 @@ class ImageProcessingService {
       );
       decodeWatch.stop();
 
-      // 2. Ultra AI Dual-Model Pipeline:
+      // 2. Ultra AI Triple-Model Pipeline:
       //    Step 2a: Compute low-light shadow-lift gamma (ONLY for resized AI inputs;
-      //    never touches original full-res RGB output!) and run U2NetP saliency.
+      //    never touches original full-res RGB output!) and run ultra-fast PP-HumanSeg
+      //    human gate (~15ms with Flip-TTA). Falls back to U2NetP on non-human scenes.
       emitProgress(ProcessingStage.runningInference, 0.32);
       final infWatch = Stopwatch()..start();
-      final u2pImg = img.copyResize(
+      final refSize = _computeScaledSize(
+        origW,
+        origH,
+        request.config.maxWorkingDimension,
+      );
+
+      final ppImg = img.copyResize(
         workingOrig,
-        width: U2NetPModelSpec.inputSize,
-        height: U2NetPModelSpec.inputSize,
+        width: PPHumanSegModelSpec.inputSize,
+        height: PPHumanSegModelSpec.inputSize,
         interpolation: img.Interpolation.linear,
       );
       final double aiGamma = request.config.enableLowLightBoost
-          ? _computeLowLightGamma(u2pImg)
+          ? _computeLowLightGamma(ppImg)
           : 1.0;
 
+      Float32List? ppRaw;
+      Float32List? ppWorking;
+      bool hasHuman = false;
+      if (request.ppHumanSegSessionAddress != null) {
+        ppRaw = _runPPHumanSegWithOptionalTta(
+          ppImg: ppImg,
+          sessionAddress: request.ppHumanSegSessionAddress!,
+          gamma: aiGamma,
+          enableFlipTta: request.config.enableFlipTta,
+        );
+        AlphaRefinementService.clampMaskBorder(
+          ppRaw,
+          PPHumanSegModelSpec.inputSize,
+          PPHumanSegModelSpec.inputSize,
+        );
+        ppWorking = AlphaRefinementService.upsampleBicubic(
+          ppRaw,
+          PPHumanSegModelSpec.inputSize,
+          PPHumanSegModelSpec.inputSize,
+          refSize.width,
+          refSize.height,
+        );
+        var humanPixels = 0;
+        for (var i = 0; i < ppWorking.length; i++) {
+          if (ppWorking[i] > 0.45) humanPixels++;
+        }
+        hasHuman = (humanPixels / ppWorking.length) > 0.008;
+      }
+
       Float32List? u2pAlpha;
-      if (request.u2netpSessionAddress != null) {
+      Float32List? u2pWorking;
+      if (!hasHuman && request.u2netpSessionAddress != null) {
+        final u2pImg = img.copyResize(
+          workingOrig,
+          width: U2NetPModelSpec.inputSize,
+          height: U2NetPModelSpec.inputSize,
+          interpolation: img.Interpolation.linear,
+        );
         Float32List? u2pNchw = _imageToU2NetPNchw(u2pImg, gamma: aiGamma);
         u2pAlpha = ModnetService.runU2NetPSync(
           sessionAddress: request.u2netpSessionAddress!,
@@ -157,26 +203,37 @@ class ImageProcessingService {
           threshold: 0.25,
           minRelativeArea: 0.12,
         );
+        u2pWorking = AlphaRefinementService.upsampleBicubic(
+          u2pAlpha,
+          U2NetPModelSpec.inputSize,
+          U2NetPModelSpec.inputSize,
+          refSize.width,
+          refSize.height,
+        );
       }
 
-      // Step 2b: Check if U2NetP subject fills <48% of the frame (e.g., Instagram
-      // screenshots or wide outdoor shots). If so, run MODNet directly on the
-      // zoomed subject crop; otherwise run MODNet on the full frame.
-      final refSize = _computeScaledSize(
-        origW,
-        origH,
-        request.config.maxWorkingDimension,
-      );
+      // Step 2b: Check if foreground subject fills <48% of the frame (using the
+      // complete human silhouette when present so limbs/clothes are never clipped).
       final ({int width, int height}) infSize;
       final Float32List workingModnetAlpha;
 
-      final cropRect = u2pAlpha != null
+      final cropRect = hasHuman
           ? _computeSubjectCropRect(
-              u2pAlpha: u2pAlpha,
+              mask: ppRaw!,
+              maskSize: PPHumanSegModelSpec.inputSize,
               origW: origW,
               origH: origH,
+              threshold: 0.14,
             )
-          : null;
+          : (u2pAlpha != null
+              ? _computeSubjectCropRect(
+                  mask: u2pAlpha,
+                  maskSize: U2NetPModelSpec.inputSize,
+                  origW: origW,
+                  origH: origH,
+                  threshold: 0.20,
+                )
+              : null);
 
       if (cropRect != null) {
         final cropW = cropRect.x1 - cropRect.x0;
@@ -245,17 +302,18 @@ class ImageProcessingService {
       }
       infWatch.stop();
 
-      // 3. Apply U2NetP dilated spatial gate + 3-channel RGB Guided Filter & Unmixing.
+      // 3. Apply Body-Safe Dual-Zone Human Gate + Interior Rescue (or U2NetP object
+      //    fallback), prune floating outdoor fragments, then refine hair & edges.
       emitProgress(ProcessingStage.refiningEdges, 0.62);
       final refineWatch = Stopwatch()..start();
-      if (u2pAlpha != null) {
-        final u2pWorking = AlphaRefinementService.upsampleBicubic(
-          u2pAlpha,
-          U2NetPModelSpec.inputSize,
-          U2NetPModelSpec.inputSize,
-          refSize.width,
-          refSize.height,
+      if (hasHuman) {
+        AlphaRefinementService.applyHumanBodyRescueAndDualZoneGate(
+          modnetAlpha: workingModnetAlpha,
+          humanSegWorking: ppWorking!,
+          width: refSize.width,
+          height: refSize.height,
         );
+      } else if (u2pWorking != null) {
         AlphaRefinementService.applySemanticSpatialGate(
           modnetAlpha: workingModnetAlpha,
           u2pAlphaWorking: u2pWorking,
@@ -263,6 +321,13 @@ class ImageProcessingService {
           height: refSize.height,
         );
       }
+      AlphaRefinementService.removeDisconnectedIslands(
+        workingModnetAlpha,
+        refSize.width,
+        refSize.height,
+        threshold: 0.16,
+        minRelativeArea: 0.015,
+      );
 
       final guideImg = (refSize.width == origW && refSize.height == origH)
           ? workingOrig
@@ -441,21 +506,22 @@ class ImageProcessingService {
   }
 
   /// Returns a padded subject bounding box in original pixel coordinates when
-  /// U2NetP detects the foreground occupies < 48% of the frame area.
+  /// the semantic mask detects the foreground occupies < 48% of the frame area.
   static ({int x0, int y0, int x1, int y1})? _computeSubjectCropRect({
-    required Float32List u2pAlpha,
+    required Float32List mask,
+    required int maskSize,
     required int origW,
     required int origH,
+    double threshold = 0.16,
   }) {
-    const size = U2NetPModelSpec.inputSize;
-    var minX = size;
-    var minY = size;
+    var minX = maskSize;
+    var minY = maskSize;
     var maxX = -1;
     var maxY = -1;
-    for (var y = 0; y < size; y++) {
-      final row = y * size;
-      for (var x = 0; x < size; x++) {
-        if (u2pAlpha[row + x] >= 0.20) {
+    for (var y = 0; y < maskSize; y++) {
+      final row = y * maskSize;
+      for (var x = 0; x < maskSize; x++) {
+        if (mask[row + x] >= threshold) {
           if (x < minX) minX = x;
           if (x > maxX) maxX = x;
           if (y < minY) minY = y;
@@ -465,13 +531,14 @@ class ImageProcessingService {
     }
     if (maxX <= minX || maxY <= minY) return null;
 
-    final areaRatio = ((maxX - minX + 1) * (maxY - minY + 1)) / (size * size);
+    final areaRatio =
+        ((maxX - minX + 1) * (maxY - minY + 1)) / (maskSize * maskSize);
     if (areaRatio >= 0.48) return null;
 
-    final sx0 = (minX * origW / size).floor();
-    final sx1 = ((maxX + 1) * origW / size).ceil();
-    final sy0 = (minY * origH / size).floor();
-    final sy1 = ((maxY + 1) * origH / size).ceil();
+    final sx0 = (minX * origW / maskSize).floor();
+    final sx1 = ((maxX + 1) * origW / maskSize).ceil();
+    final sy0 = (minY * origH / maskSize).floor();
+    final sy1 = ((maxY + 1) * origH / maskSize).ceil();
 
     final bw = sx1 - sx0;
     final bh = sy1 - sy0;
@@ -605,6 +672,45 @@ class ImageProcessingService {
         final cons = v1 < v2 ? v1 : v2;
         final disagreeW = ((diff - 0.12) / 0.35).clamp(0.0, 1.0);
         fused[row + x] = avg * (1.0 - 0.55 * disagreeW) + cons * (0.55 * disagreeW);
+      }
+    }
+    return fused;
+  }
+
+  /// Runs PP-HumanSeg inference on [ppImg] (`192 x 192`) with optional
+  /// Horizontal-Flip TTA averaging (~15ms total CPU).
+  static Float32List _runPPHumanSegWithOptionalTta({
+    required img.Image ppImg,
+    required int sessionAddress,
+    required double gamma,
+    required bool enableFlipTta,
+  }) {
+    const s = PPHumanSegModelSpec.inputSize;
+    Float32List? nchw1 = _imageToModnetNchw(ppImg, gamma: gamma);
+    final p1 = ModnetService.runPPHumanSegSync(
+      sessionAddress: sessionAddress,
+      nchwInput: nchw1,
+    );
+    nchw1 = null;
+
+    if (!enableFlipTta) return p1;
+
+    Float32List? nchwFlip = _imageToModnetNchw(
+      ppImg,
+      gamma: gamma,
+      horizontalFlip: true,
+    );
+    final p2Flipped = ModnetService.runPPHumanSegSync(
+      sessionAddress: sessionAddress,
+      nchwInput: nchwFlip,
+    );
+    nchwFlip = null;
+
+    final fused = Float32List(s * s);
+    for (var y = 0; y < s; y++) {
+      final row = y * s;
+      for (var x = 0; x < s; x++) {
+        fused[row + x] = 0.5 * (p1[row + x] + p2Flipped[row + (s - 1 - x)]);
       }
     }
     return fused;
@@ -910,7 +1016,7 @@ class ImageProcessingService {
           int outB = bByte;
 
           // Color unmixing + thin-strand foreground restoration along edges.
-          if (alpha > 0.01 && alpha < 0.92 && cfg.dehaloStrength > 0.0) {
+          if (alpha > 0.01 && alpha < 0.97 && cfg.dehaloStrength > 0.0) {
             final avail = fbAvail[i00] * w00 +
                 fbAvail[i10] * w10 +
                 fbAvail[i01] * w01 +
@@ -958,7 +1064,7 @@ class ImageProcessingService {
               final cleanB = unmixB + (estFgB - unmixB) * fgMix;
 
               final dehaloW = avail *
-                  ((0.92 - alpha) / 0.25).clamp(0.0, 1.0) *
+                  ((0.97 - alpha) / 0.16).clamp(0.0, 1.0) *
                   (alpha / 0.04).clamp(0.0, 1.0) *
                   cfg.dehaloStrength;
 

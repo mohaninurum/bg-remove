@@ -66,6 +66,7 @@ class BackgroundRemovalRepositoryImpl implements BackgroundRemovalRepository {
       sourcePath: imagePath,
       outputPngPath: outputPngPath,
       sessionAddress: modnetService.sessionAddress,
+      ppHumanSegSessionAddress: modnetService.ppHumanSegSessionAddress,
       u2netpSessionAddress: modnetService.u2netpSessionAddress,
       executionProvider: modnetService.executionProvider,
       config: refinementConfig,

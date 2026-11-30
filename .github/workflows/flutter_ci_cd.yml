@@ -68,6 +68,11 @@ jobs:
             echo "Downloading U2NetP semantic gate model..."
             curl -fL --retry 3 "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx" -o "$U2NETP_PATH"
           fi
+          PPHUMANSEG_PATH="assets/models/pphumanseg.onnx"
+          if [ ! -f "$PPHUMANSEG_PATH" ] || [ "$(wc -c < "$PPHUMANSEG_PATH")" -lt 1000000 ]; then
+            echo "Downloading PP-HumanSeg human silhouette gate model..."
+            curl -fL --retry 3 "https://huggingface.co/opencv/human_segmentation_pphumanseg/resolve/main/human_segmentation_pphumanseg_2023mar.onnx" -o "$PPHUMANSEG_PATH"
+          fi
           ls -lh assets/models/
 
       - name: Install Flutter dependencies
